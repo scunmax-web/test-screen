@@ -40,8 +40,8 @@ jobs:
           #include <Wire.h>
           #include <U8g2lib.h>
 
-          constexpr uint8_t sda = 4;
-          constexpr uint8_t scl = 5;
+          constexpr uint8_t sda = 3;
+          constexpr uint8_t scl = 4;
           $DISPLAY_CLASS display(U8G2_R0, U8X8_PIN_NONE, scl, sda);
 
           void setup() {
@@ -65,7 +65,7 @@ jobs:
           EOF
           arduino-cli compile --fqbn esp32:esp32:esp32c3 --output-dir "$PWD/build" OledTest
           test -s build/OledTest.ino.merged.bin
-          cp build/OledTest.ino.merged.bin "dist/esp32c3-oled-$DISPLAY_DRIVER-flash-0x0.bin"
+          cp build/OledTest.ino.merged.bin "dist/esp32c3-oled-$DISPLAY_DRIVER-sda3-scl4-flash-0x0.bin"
       - uses: actions/upload-artifact@v4
         with:
           name: esp32c3-oled-${{ matrix.driver }}
