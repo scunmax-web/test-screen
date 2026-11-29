@@ -1,0 +1,71 @@
+name: Build Gemini English Tutor
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: [.github/workflows/gemini-tutor.yml]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: pip install platformio==6.1.18 esptool==4.8.1
+      - name: Prepare and compile firmware
+        run: |
+          mkdir -p src output
+          cat > platformio.ini <<'PIO'
+          [env:esp32c3]
+          platform = espressif32@6.9.0
+          board = esp32-c3-devkitm-1
+          framework = arduino
+          monitor_speed = 115200
+          board_build.partitions = huge_app.csv
+          lib_deps =
+            olikraus/U8g2@^2.36.0
+            bblanchon/ArduinoJson@^6.21.5
+          PIO
+          cat > src/main.cpp <<'CPP'
+          #include <Arduino.h>
+          #include <Wire.h>
+          #include <WiFi.h>
+          #include <WiFiClientSecure.h>
+          #include <HTTPClient.h>
+          #include <WebServer.h>
+          #include <Preferences.h>
+          #include <ArduinoJson.h>
+          #include <U8g2lib.h>
+          #include <driver/i2s.h>
+          #include <mbedtls/base64.h>
+          #include <time.h>
+          // Supply a trusted root certificate in the setup page; never disable TLS verification.
+          U8G2_SSD1306_128X64_NONAME_F_HW_I2C oled(U8G2_R0,U8X8_PIN_NONE,4,3);
+          Preferences prefs; WebServer server(80);
+          String ssid,pass,key,model,ca,mode, result; bool ap=false, micOK=false;
+          constexpr int BTN=10, RATE=16000, MAXS=RATE*5;
+          // Record to flash filesystem rather than holding audio and base64 simultaneously in RAM.
+          #include <LittleFS.h>
+          void screen(String a,String b="") { oled.clearBuffer(); oled.setFont(u8g2_font_6x12_tf); oled.drawUTF8(0,14,a.c_str()); oled.drawUTF8(0,34,b.c_str()); oled.sendBuffer(); }
+          // Vietnamese glyphs are available in the Unifont Vietnamese subset.
+          void page(const String &s, unsigned offset){ oled.clearBuffer(); oled.setFont(u8g2_font_unifont_t_vietnamese1); unsigned p=offset; for(int y=14;y<=62 && p<s.length();y+=16){String line; while(p<s.length()){unsigned n=1; uint8_t c=s[p]; if(c>=0xF0)n=4;else if(c>=0xE0)n=3;else if(c>=0xC0)n=2; if(s[p]=='\n'){p++;break;} String t=line+s.substring(p,p+n); if(oled.getUTF8Width(t.c_str())>128 && line.length())break; line=t;p+=n;} oled.drawUTF8(0,y,line.c_str());} oled.sendBuffer(); }
+          void setupAP(){ap=true;WiFi.mode(WIFI_AP);WiFi.softAP("EnglishTutor","Tutor8264");screen("Setup WiFi","192.168.4.1");}
+          void put16(File &f,uint16_t x){f.write((uint8_t*)&x,2);} void put32(File &f,uint32_t x){f.write((uint8_t*)&x,4);}
+          void header(File &f,uint32_t n){f.seek(0);f.write((const uint8_t*)"RIFF",4);put32(f,n+36);f.write((const uint8_t*)"WAVEfmt ",8);put32(f,16);put16(f,1);put16(f,1);put32(f,RATE);put32(f,RATE*2);put16(f,2);put16(f,16);f.write((const uint8_t*)"data",4);put32(f,n);}
+          bool record(){File f=LittleFS.open("/audio.wav","w");if(!f)return false;header(f,0);screen("Listening...","Release to send");i2s_zero_dma_buffer(I2S_NUM_0);int32_t raw[256];int16_t pcm[256];unsigned total=0;while(digitalRead(BTN)==LOW && total<MAXS){size_t got=0;if(i2s_read(I2S_NUM_0,raw,sizeof(raw),&got,pdMS_TO_TICKS(100))!=ESP_OK)break;unsigned n=min((unsigned)(got/4),(unsigned)(MAXS-total));for(unsigned i=0;i<n;i++){int32_t v=raw[i]>>14;pcm[i]=constrain(v,-32768,32767);}if(f.write((uint8_t*)pcm,n*2)!=n*2){f.close();return false;}total+=n;}header(f,total*2);f.close();return total>4000;}
+          // Build JSON on flash, encoding in chunks divisible by 3.
+          bool buildRequest(){File in=LittleFS.open("/audio.wav","r"), out=LittleFS.open("/request.json","w");if(!in||!out)return false;String prompt="Transcribe the audio and translate Vietnamese to English or English to Vietnamese. Return only the original text, newline, then natural translation. For a single English word include IPA if possible. No markdown. ";if(mode=="vi")prompt+="Translate into English.";if(mode=="en")prompt+="Translate into Vietnamese.";DynamicJsonDocument d(1024);d["text"]=prompt;String p;serializeJson(d,p);out.print("{\"contents\":[{\"parts\":[");out.print(p);out.print(",{\"inline_data\":{\"mime_type\":\"audio/wav\",\"data\":\"");uint8_t buf[768], enc[1025];while(in.available()){size_t n=in.read(buf,sizeof(buf)),olen=0;if(mbedtls_base64_encode(enc,sizeof(enc),&olen,buf,n)!=0)return false;if(out.write(enc,olen)!=olen)return false;}out.print("\"}}]}],\"generationConfig\":{\"maxOutputTokens\":512}}");out.close();in.close();return true;}
+          String translate(){if(WiFi.status()!=WL_CONNECTED)return "WiFi disconnected";if(!key.length()||!ca.length())return "Setup API key / CA";if(time(nullptr)<1700000000)return "Waiting for WiFi time";screen("Gemini AI","Translating...");if(!buildRequest())return "Request file error";WiFiClientSecure client;client.setCACert(ca.c_str());HTTPClient http;http.setTimeout(35000);String url="https://generativelanguage.googleapis.com/v1beta/models/"+model+":generateContent";if(!http.begin(client,url))return "HTTPS error";http.addHeader("Content-Type","application/json");http.addHeader("x-goog-api-key",key);File f=LittleFS.open("/request.json","r");int status=http.sendRequest("POST",&f,f.size());f.close();String response=http.getString();http.end();LittleFS.remove("/request.json");LittleFS.remove("/audio.wav");if(status!=200)return "API error "+String(status);DynamicJsonDocument doc(12288);if(deserializeJson(doc,response))return "JSON error";String t;for(JsonObject part:doc["candidates"][0]["content"]["parts"].as<JsonArray>()){if(part["thought"]|false)continue;t+=part["text"]|"";}return t.length()?t:"No translation";}
+          void setup(){Serial.begin(115200);pinMode(BTN,INPUT_PULLUP);oled.begin();screen("English Tutor","Starting...");if(!LittleFS.begin(true)){screen("Storage error");return;}prefs.begin("tutor",false);ssid=prefs.getString("ssid");pass=prefs.getString("pass");key=prefs.getString("key");ca=prefs.getString("ca");model=prefs.getString("model","gemini-3.1-flash-lite");mode=prefs.getString("mode","auto");i2s_config_t cfg={};cfg.mode=(i2s_mode_t)(I2S_MODE_MASTER|I2S_MODE_RX);cfg.sample_rate=RATE;cfg.bits_per_sample=I2S_BITS_PER_SAMPLE_32BIT;cfg.channel_format=I2S_CHANNEL_FMT_ONLY_LEFT;cfg.communication_format=I2S_COMM_FORMAT_STAND_I2S;cfg.intr_alloc_flags=0;cfg.dma_buf_count=4;cfg.dma_buf_len=256;i2s_pin_config_t pins={};pins.mck_io_num=I2S_PIN_NO_CHANGE;pins.bck_io_num=5;pins.ws_io_num=6;pins.data_out_num=I2S_PIN_NO_CHANGE;pins.data_in_num=7;micOK=i2s_driver_install(I2S_NUM_0,&cfg,0,nullptr)==ESP_OK && i2s_set_pin(I2S_NUM_0,&pins)==ESP_OK;WiFi.mode(WIFI_STA);WiFi.setAutoReconnect(true);if(ssid.length())WiFi.begin(ssid.c_str(),pass.c_str());unsigned start=millis();while(ssid.length()&&WiFi.status()!=WL_CONNECTED&&millis()-start<12000)delay(100);if(WiFi.status()!=WL_CONNECTED||digitalRead(BTN)==LOW||!key.length()||!ca.length())setupAP();else{configTime(0,0,"pool.ntp.org","time.google.com");screen("English Tutor","Hold to speak");}server.on("/",HTTP_GET,[]{server.send(200,"text/html; charset=utf-8",R"HTML(<meta name=viewport content='width=device-width,initial-scale=1'><h2>English Tutor Setup</h2><form method=post action=/save>WiFi SSID<br><input name=ssid required><br>Password<br><input name=pass type=password><br>Gemini API key<br><input name=key type=password required><br>Model<br><input name=model value=gemini-3.1-flash-lite><br>Trusted Google root CA PEM<br><textarea name=ca rows=8 cols=35 required></textarea><br><select name=mode><option value=auto>Auto</option><option value=vi>Vietnamese to English</option><option value=en>English to Vietnamese</option></select><br><button>Save and restart</button></form>)HTML");});server.on("/save",HTTP_POST,[]{if(!ap){server.send(403,"text/plain","Setup AP only");return;}for(auto n:{"ssid","pass","key","ca","model","mode"})prefs.putString(n,server.arg(n));server.send(200,"text/plain","Saved. Restarting.");delay(500);ESP.restart();});if(ap)server.begin();}
+          void loop(){if(ap){server.handleClient();delay(10);return;}static unsigned last=0,offset=0;if(digitalRead(BTN)==LOW){delay(35);if(digitalRead(BTN)==LOW){if(!micOK)result="Microphone error";else if(record())result=translate();else result="Speak longer";offset=0;page(result,offset);while(digitalRead(BTN)==LOW)delay(10);last=millis();}}if(result.length()&&millis()-last>3500){last=millis();for(int i=0;i<24&&offset<result.length();i++){offset++;while(offset<result.length()&&((uint8_t)result[offset]&0xC0)==0x80)offset++;}if(offset>=result.length())offset=0;page(result,offset);}delay(15);}
+          CPP
+          pio run
+          python -m esptool --chip esp32c3 merge_bin -o output/esp32c3-gemini-tutor-sda3-scl4-flash-0x0.bin --flash_mode dio --flash_size 4MB 0x0 .pio/build/esp32c3/bootloader.bin 0x8000 .pio/build/esp32c3/partitions.bin 0xe000 ~/.platformio/packages/framework-arduinoespressif32/tools/partitions/boot_app0.bin 0x10000 .pio/build/esp32c3/firmware.bin
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ESP32-C3-Gemini-English-Tutor
+          path: output/*.bin
+          if-no-files-found: error
