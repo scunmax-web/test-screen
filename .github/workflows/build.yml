@@ -1,0 +1,73 @@
+name: Build ESP32-C3 OLED test
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  firmware:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - driver: SSD1306
+            display: U8G2_SSD1306_128X64_NONAME_F_HW_I2C
+          - driver: SH1106
+            display: U8G2_SH1106_128X64_NONAME_F_HW_I2C
+    steps:
+      - uses: arduino/setup-arduino-cli@v2
+        with:
+          version: "1.2.2"
+      - name: Install ESP32 core and display library
+        run: |
+          index=https://espressif.github.io/arduino-esp32/package_esp32_index.json
+          arduino-cli core update-index --additional-urls "$index"
+          arduino-cli core install esp32:esp32@3.2.1 --additional-urls "$index"
+          arduino-cli lib install U8g2@2.36.5
+      - name: Build merged flash image
+        env:
+          DISPLAY_CLASS: ${{ matrix.display }}
+          DISPLAY_DRIVER: ${{ matrix.driver }}
+        run: |
+          mkdir -p OledTest build dist
+          cat > OledTest/OledTest.ino <<EOF
+          #include <Arduino.h>
+          #include <Wire.h>
+          #include <U8g2lib.h>
+
+          constexpr uint8_t sda = 4;
+          constexpr uint8_t scl = 5;
+          $DISPLAY_CLASS display(U8G2_R0, U8X8_PIN_NONE, scl, sda);
+
+          void setup() {
+            display.setI2CAddress(0x3C << 1);
+            display.setBusClock(100000);
+            display.begin();
+            display.setFont(u8g2_font_6x12_tf);
+          }
+
+          void loop() {
+            char seconds[24];
+            snprintf(seconds, sizeof(seconds), "Uptime: %lu s", millis() / 1000UL);
+            display.clearBuffer();
+            display.drawFrame(0, 0, 128, 64);
+            display.drawStr(8, 15, "ESP32-C3 OLED OK");
+            display.drawStr(8, 31, "$DISPLAY_DRIVER 0x3C");
+            display.drawStr(8, 48, seconds);
+            display.sendBuffer();
+            delay(250);
+          }
+          EOF
+          arduino-cli compile --fqbn esp32:esp32:esp32c3 --output-dir "$PWD/build" OledTest
+          test -s build/OledTest.ino.merged.bin
+          cp build/OledTest.ino.merged.bin "dist/esp32c3-oled-$DISPLAY_DRIVER-flash-0x0.bin"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: esp32c3-oled-${{ matrix.driver }}
+          path: dist/*.bin
+          if-no-files-found: error
